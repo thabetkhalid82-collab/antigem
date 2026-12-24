@@ -104,10 +104,13 @@ class AgyChatBackend(
         if (AgyCustomProvider.isActive()) {
             if (conn is SystemConnectionState.Connected) conn.copy(
                 hubStatus = "online",
-                error = null
+                error = null,
+                isAuth = true,
+                hasCsrfToken = true
             ) else SystemConnectionState.Connected(
-                status = ai.antigem.data.remote.SystemStatus.READY,
-                hubStatus = "online"
+                hubStatus = "online",
+                isAuth = true,
+                hasCsrfToken = true
             )
         } else if (conn !is SystemConnectionState.Connected || (!provider.pending && !provider.enabled) ||
             !AgyProvider.local()) conn
