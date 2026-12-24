@@ -3714,17 +3714,15 @@ class AgyChatBackend(
                 val accumulated = StringBuilder()
                 val thinkingAccumulated = StringBuilder()
 
+                var streamError: String? = null
                 AgyCustomStreamClient.streamChat(
                     messages = history,
                     model = model
                 ).collect { event ->
+                    if (streamError != null) return@collect
                     if (event.error != null) {
-                        withContext(Dispatchers.Main) {
-                            val errMsg = "⚠️ **Custom Provider Error**\n\n${event.error}"
-                            updateCustomAssistantMessage(assistantMsgId, errMsg, thinkingAccumulated.toString(), false, model)
-                            _isStreaming.value = false
-                        }
-                        return@launch
+                        streamError = event.error
+                        return@collect
                     }
                     if (event.content.isNotEmpty()) {
                         accumulated.append(event.content)
@@ -3741,6 +3739,15 @@ class AgyChatBackend(
                             event.model ?: model
                         )
                     }
+                }
+
+                if (streamError != null) {
+                    withContext(Dispatchers.Main) {
+                        val errMsg = "⚠️ **Custom Provider Error**\n\n$streamError"
+                        updateCustomAssistantMessage(assistantMsgId, errMsg, thinkingAccumulated.toString(), false, model)
+                        _isStreaming.value = false
+                    }
+                    return@launch
                 }
 
                 withContext(Dispatchers.Main) {
