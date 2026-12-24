@@ -49,6 +49,8 @@ import ai.antigem.data.agent.ChatSessionStore
 import ai.antigem.ui.chat.PendingToolApproval
 import kotlinx.coroutines.CoroutineScope
 import ai.antigem.i18n.L
+import ai.antigem.data.agent.agy.AgyCustomProvider
+import ai.antigem.data.agent.agy.AgyCustomStreamClient
 
 /**
  * Antigravity (agy --hub) chat backend: conversation sync, live trajectory stream, prompts, approvals,
@@ -98,7 +100,16 @@ class AgyChatBackend(
     val systemConnectionState: StateFlow<SystemConnectionState> = combine(
         agyBridgeService.systemConnectionState, AgyProvider.state
     ) { conn, provider ->
-        if (conn !is SystemConnectionState.Connected || (!provider.pending && !provider.enabled) ||
+        // Custom provider active: bypass Google hub auth requirements
+        if (AgyCustomProvider.isActive()) {
+            if (conn is SystemConnectionState.Connected) conn.copy(
+                hubStatus = "online",
+                error = null
+            ) else SystemConnectionState.Connected(
+                status = ai.antigem.data.remote.SystemStatus.READY,
+                hubStatus = "online"
+            )
+        } else if (conn !is SystemConnectionState.Connected || (!provider.pending && !provider.enabled) ||
             !AgyProvider.local()) conn
         else when {
             provider.pending && provider.busy -> conn.copy(hubStatus = "starting", error = null)
@@ -444,7 +455,7 @@ class AgyChatBackend(
         historyChunk: Boolean,
         isLiveActive: Boolean
     ) {
-        if (AgyProvider.enabled()) return
+        if (AgyProvider.enabled() || AgyCustomProvider.isActive()) return
         val allowShow = if (historyChunk) _optimisticSend.value?.conversationId == conversationId else isLiveActive
         if (!allowShow && !historyChunk) return
         val err = findLatestValidationError(update) ?: return
@@ -682,6 +693,7 @@ class AgyChatBackend(
     }
 
     fun loginToAgyHub(force: Boolean = false) {
+        if (AgyCustomProvider.isActive()) return
         if (AgyProvider.enabled() || AgyProvider.blocked()) return
         if (_isAuthBusy.value && !force) return
         if (!isNetworkConnected()) {
@@ -1086,6 +1098,31 @@ class AgyChatBackend(
                     }
                 }
                 delay(20_000)
+            }
+        }
+
+        // Watch custom provider changes and populate models
+        backendScope.launch {
+            AgyCustomProvider.state.collect { custom ->
+                if (custom.enabled && custom.models.isNotEmpty()) {
+                    val customModels = custom.models.map { m ->
+                        AiModel(
+                            id = m.id,
+                            key = m.id,
+                            displayName = m.name.ifBlank { m.id },
+                            supportsThinking = false
+                        )
+                    }
+                    _availableModels.value = customModels
+                    _enabledModels.value = customModels
+                    if (custom.selectedModelId.isNotBlank()) {
+                        _selectedModelId.value = custom.selectedModelId
+                    } else if (customModels.isNotEmpty()) {
+                        _selectedModelId.value = customModels.first().id
+                    }
+                } else if (!custom.enabled) {
+                    // Custom provider disabled: restore hub models (refreshQuotas will repopulate)
+                }
             }
         }
 
@@ -2243,6 +2280,12 @@ class AgyChatBackend(
     override fun sendMessage(content: String, delivery: QueueDelivery?) {
         if (content.isBlank() && (delivery?.message?.attachments ?: _attachments.value).isEmpty()) return
 
+        // Custom provider active: route through OpenAI/Anthropic streaming, bypass Google hub checks
+        if (AgyCustomProvider.isActive()) {
+            sendCustomProviderMessage(content, delivery)
+            return
+        }
+
         if (delivery != null && (isReconnecting.value || readFailed.value)) return delivery.rejected()
         val state = systemConnectionState.value
         if (AgyProvider.blocked() || (AgyProvider.enabled() && (!state.isReady || !_agyAuthInfo.value.geminiKey ||
@@ -3108,9 +3151,12 @@ class AgyChatBackend(
         if (conv != null && _compacting.value?.conversationId == conv.id) _compacting.value = null
 
         if (conv != null) {
-            backendScope.launch {
-                val hubUrl = AuthPreferences.currentHubUrl
-                agyHubClient.cancelCascadeInvocation(conv.id, hubUrl)
+            // Custom provider: no hub to cancel; just stop the local streaming flag
+            if (!AgyCustomProvider.isActive()) {
+                backendScope.launch {
+                    val hubUrl = AuthPreferences.currentHubUrl
+                    agyHubClient.cancelCascadeInvocation(conv.id, hubUrl)
+                }
             }
 
             val list = _messages.value.map {
@@ -3148,6 +3194,11 @@ class AgyChatBackend(
 
     fun refreshQuotas(force: Boolean = true, showToastFeedback: Boolean = false) {
         if (AgyProvider.blocked()) return
+        // Custom provider active: models come from AgyCustomProvider, no hub quotas needed
+        if (AgyCustomProvider.isActive()) {
+            resetQuotaState()
+            return
+        }
         val gemini = AgyProvider.enabled()
         if (gemini && (!_agyAuthInfo.value.geminiKey || !_agyAuthInfo.value.isLoggedIn)) return
         refreshQuotasJob?.cancel()
@@ -3584,6 +3635,152 @@ class AgyChatBackend(
     fun resetQuotaState() {
         _quotas.value = emptyList()
         _quotaSummary.value = null
+    }
+
+    // ---- Custom provider streaming (OpenAI / Anthropic compatible endpoints) ----
+
+    /**
+     * When Antigravity's Custom Provider is enabled (OpenAI or Anthropic mode), chat requests route here
+     * instead of through the Google agy --hub. Streaming responses appear in the Antigravity chat UI.
+     */
+    private fun sendCustomProviderMessage(content: String, delivery: QueueDelivery?) {
+        val providerState = AgyCustomProvider.state.value
+        val model = providerState.selectedModelId.ifBlank {
+            providerState.models.firstOrNull()?.id ?: run {
+                android.widget.Toast.makeText(application, "Add a model in Custom Provider settings", android.widget.Toast.LENGTH_SHORT).show()
+                delivery?.rejected()
+                return
+            }
+        }
+        val finalPrompt = content.trim()
+        if (finalPrompt.isBlank()) { delivery?.rejected(); return }
+
+        val conv = _currentConversation.value ?: run {
+            startNewChat()
+            _currentConversation.value ?: return
+        }
+
+        // Update conversation title from first message
+        val isFirstUserMsg = _messages.value.none { it.role == MessageRole.USER }
+        val updatedConv = if (isFirstUserMsg || conv.title == "New Chat" || conv.title.isBlank()) {
+            val title = finalPrompt.take(40) + if (finalPrompt.length > 40) "..." else ""
+            conv.copy(title = title, updatedAt = System.currentTimeMillis())
+        } else {
+            conv.copy(updatedAt = System.currentTimeMillis())
+        }
+        _currentConversation.value = updatedConv
+
+        _attachments.value = emptyList()
+
+        // Add user message to the chat
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            conversationId = conv.id,
+            role = MessageRole.USER,
+            content = finalPrompt,
+            isStreaming = false
+        )
+        val assistantMsgId = UUID.randomUUID().toString()
+        val assistantMsg = ChatMessage(
+            id = assistantMsgId,
+            conversationId = conv.id,
+            role = MessageRole.ASSISTANT,
+            content = "",
+            isStreaming = true,
+            modelId = model
+        )
+        _messages.value = _messages.value + userMsg + assistantMsg
+        _isStreaming.value = true
+
+        // Add to conversations list if new
+        if (!_conversations.value.any { it.id == conv.id }) {
+            _conversations.value = listOf(updatedConv) + _conversations.value
+        } else {
+            _conversations.value = _conversations.value.map { if (it.id == updatedConv.id) updatedConv else it }
+        }
+
+        delivery?.accepted()
+
+        backendScope.launch(Dispatchers.IO) {
+            try {
+                // Build message history for the API call
+                val history = _messages.value.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+                    .filter { it.id != assistantMsgId } // exclude the empty assistant placeholder
+                    .map { AgyCustomStreamClient.ChatMessage(role = it.role.name.lowercase(), content = it.content) }
+
+                val accumulated = StringBuilder()
+                val thinkingAccumulated = StringBuilder()
+
+                AgyCustomStreamClient.streamChat(
+                    messages = history,
+                    model = model
+                ).collect { event ->
+                    if (event.error != null) {
+                        withContext(Dispatchers.Main) {
+                            val errMsg = "⚠️ **Custom Provider Error**\n\n${event.error}"
+                            updateCustomAssistantMessage(assistantMsgId, errMsg, thinkingAccumulated.toString(), false, model)
+                            _isStreaming.value = false
+                        }
+                        return@launch
+                    }
+                    if (event.content.isNotEmpty()) {
+                        accumulated.append(event.content)
+                    }
+                    if (event.thinkingContent.isNotEmpty()) {
+                        thinkingAccumulated.append(event.thinkingContent)
+                    }
+                    withContext(Dispatchers.Main) {
+                        updateCustomAssistantMessage(
+                            assistantMsgId,
+                            accumulated.toString(),
+                            thinkingAccumulated.toString(),
+                            true,
+                            event.model ?: model
+                        )
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    updateCustomAssistantMessage(
+                        assistantMsgId,
+                        accumulated.toString(),
+                        thinkingAccumulated.toString(),
+                        false,
+                        model
+                    )
+                    _isStreaming.value = false
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    val errMsg = "⚠️ **Connection Error**\n\nCould not reach ${providerState.baseUrl}\n\n`${e.message}`"
+                    updateCustomAssistantMessage(assistantMsgId, errMsg, "", false, model)
+                    _isStreaming.value = false
+                }
+            }
+        }
+    }
+
+    private fun updateCustomAssistantMessage(
+        msgId: String,
+        content: String,
+        thought: String,
+        isStreaming: Boolean,
+        model: String
+    ) {
+        val list = _messages.value.toMutableList()
+        val index = list.indexOfFirst { it.id == msgId }
+        if (index >= 0) {
+            list[index] = list[index].copy(
+                content = content,
+                thoughtText = thought.ifBlank { null },
+                isStreaming = isStreaming,
+                modelId = model
+            )
+            _messages.value = list
+        }
+        if (!isStreaming) {
+            ai.antigem.ui.chat.ChatFeedCache.prewarm(_messages.value)
+        }
     }
 
     /** Stops streaming the current AGY chat because another agent's chat is being opened. */

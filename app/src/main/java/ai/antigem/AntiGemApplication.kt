@@ -100,6 +100,7 @@ class AntiGemApplication : Application(), coil.ImageLoaderFactory, androidx.work
         if (ai.antigem.crash.CrashHandler.isCrashProcess(this)) return
         // loads the saved server addresses, Remote mode and the SSH key into memory before anything connects
         ai.antigem.data.agent.agy.AgyProvider.init(this, ai.antigem.data.preferences.AuthPreferences(this))
+        ai.antigem.data.agent.agy.AgyCustomProvider.init(this)
         // Load the shared Compose state for Developer options before any screen takes a snapshot.
         ai.antigem.data.debug.DeveloperOptions.init(this)
         ai.antigem.data.power.WorkPower.init(this)

@@ -2,6 +2,7 @@ package ai.antigem.ui.chat
 
 import ai.antigem.AppViewMode
 import ai.antigem.data.agent.agy.AgyProvider
+import ai.antigem.data.agent.agy.AgyCustomProvider
 import ai.antigem.theme.ChatType
 import ai.antigem.theme.EtaSurface
 import ai.antigem.theme.LocalChatScheme
@@ -720,6 +721,7 @@ fun ChatScreen(
     val agyAuthInfo by viewModel.agyAuthInfo.collectAsState()
     val agyProvider by AgyProvider.state.collectAsState()
     val customAgy = (agyProvider.enabled || agyProvider.pending) && AgyProvider.local()
+    val customProviderActive = AgyCustomProvider.isActive()
     val openAgyProvider: () -> Unit = { navigation.settings(SettingsLaunch(SettingsSection.AGY_PROVIDER)) }
     val isAuthBusy by viewModel.isAuthBusy.collectAsState()
 
@@ -2523,7 +2525,8 @@ fun ChatScreen(
             pickerVisible = showModelSelector || showAttachmentSelector,
             restoreEditor = windowVisible && !showSettingsDialog && !showAttachFromFiles,
             agent = currentConv?.agent ?: newChatAgent,
-            isOnline = if (isAgyChat && (isReconnecting || agyReadFailed)) false
+            isOnline = if (isAgyChat && customProviderActive) enabledModels.isNotEmpty()
+                else if (isAgyChat && (isReconnecting || agyReadFailed)) false
                 else if (isAgyChat && customAgy) systemConnectionState.isReady && enabledModels.isNotEmpty() && currentConv?.isCloud != true
                 else if (ai.antigem.ui.local.isLocalChatOnScreen()) ai.antigem.ui.local.localStateOnScreen() == ai.antigem.data.agent.local.LocalState.READY
                 else if (ai.antigem.ui.dsh.isDshChatOnScreen()) !ai.antigem.ui.dsh.dshStateOnScreen().isBlocking
@@ -2533,6 +2536,7 @@ fun ChatScreen(
                 needsApiModel || ai.antigem.ui.local.isLocalChatOnScreen() || ai.antigem.ui.dsh.isDshChatOnScreen() || isOpenCodeChat -> true
                 isCodexChat -> codexState != CodexState.SIGNED_OUT
                 isClaudeChat -> !claudeChatState.needsSignIn
+                isAgyChat && customProviderActive -> true
                 else -> customAgy || systemConnectionState.isAuth
             },
             needsApiModel = needsApiModel,
