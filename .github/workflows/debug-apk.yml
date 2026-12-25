@@ -48,7 +48,7 @@ jobs:
       - name: Build Debug APK (arm64-v8a)
         run: |
           chmod +x gradlew scripts/build_all_apks.sh
-          bash scripts/build_all_apks.sh --debug
+          bash scripts/build_all_apks.sh
           echo "---"
           echo "Output files:"
           ls -lh output/
