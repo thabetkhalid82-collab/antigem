@@ -47,48 +47,51 @@ jobs:
 
       - name: Build Debug APK (arm64-v8a)
         run: |
-          chmod +x gradlew scripts/build_all_apks.sh 2>/dev/null || true
-          ./gradlew :app:assembleDebug -Pabi=arm64 --no-daemon --stacktrace
-
-      - name: Find APK
-        id: find_apk
-        run: |
-          APK=$(find app/build/outputs/apk -name "*.apk" -type f | head -1)
+          chmod +x gradlew scripts/build_all_apks.sh
+          bash scripts/build_all_apks.sh --debug
+          echo "---"
+          echo "Output files:"
+          ls -lh output/
+          echo "---"
+          APK=$(ls output/AntiGem-*-debug.apk 2>/dev/null | head -1)
           if [ -z "$APK" ]; then
-            echo "No APK found!"
-            find app/build/outputs -type f | head -20
+            echo "ERROR: No debug APK found in output/"
+            find output/ -type f
             exit 1
           fi
-          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$(basename $APK)" >> "$GITHUB_OUTPUT"
-          echo "Found APK: $APK"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          echo "Found APK: $APK ($(stat -c%s "$APK") bytes)"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AntiGem-Debug-arm64
-          path: ${{ steps.find_apk.outputs.apk_path }}
+          path: ${{ env.APK }}
           retention-days: 30
+          compression-level: 0
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: dev-${{ github.run_number }}
-          name: "AntiGem Dev Build #${{ github.run_number }}"
-          body: |
-            **AntiGem Dev** (arm64-v8a debug APK)
+      - name: Create Release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="dev-build-${{ github.run_number }}"
+          APK_FILE="${{ env.APK }}"
+          APK_NAME="AntiGem-Dev-arm64-debug.apk"
+          cp "$APK_FILE" "$APK_NAME"
+          echo "Uploading $APK_NAME ($(stat -c%s "$APK_NAME") bytes)..."
+          gh release create "$TAG" "$APK_NAME" \
+            --title "AntiGem Dev Build #${{ github.run_number }}" \
+            --notes "**AntiGem Dev** (arm64-v8a debug APK)
 
-            Custom Provider support for Antigravity:
-            - OpenAI-compatible endpoints (FreeLLMAPI, Ollama, LM Studio, vLLM)
-            - Anthropic-compatible endpoints
-            - No Google sign-in required when Custom Provider is active
-            - Streaming responses with markdown/code blocks
-            - Manual model ID entry + auto-fetch from /models endpoint
+          Custom Provider support for Antigravity:
+          - OpenAI-compatible endpoints (FreeLLMAPI, Ollama, LM Studio, vLLM)
+          - Anthropic-compatible endpoints
+          - No Google sign-in required when Custom Provider is active
+          - Streaming responses with markdown/code blocks
+          - Manual model ID entry + auto-fetch from /models endpoint
 
-            Branch: `${{ github.ref_name }}`
-            Commit: `${{ github.sha }}`
+          Branch: \`${{ github.ref_name }}\`
+          Commit: \`${{ github.sha }}\`
 
-            Installs alongside the official app as **AntiGem Dev** (`ai.antidev`).
-          files: ${{ steps.find_apk.outputs.apk_path }}
-          draft: false
-          prerelease: true
+          Installs alongside the official app as **AntiGem Dev** (\`ai.antidev\`)." \
+            --prerelease
