@@ -70,10 +70,25 @@ jobs:
           path: ${{ steps.find_apk.outputs.apk_path }}
           retention-days: 30
 
-      - name: Create Release (if tag pushed)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: dev-${{ github.run_number }}
+          name: "AntiGem Dev Build #${{ github.run_number }}"
+          body: |
+            **AntiGem Dev** (arm64-v8a debug APK)
+
+            Custom Provider support for Antigravity:
+            - OpenAI-compatible endpoints (FreeLLMAPI, Ollama, LM Studio, vLLM)
+            - Anthropic-compatible endpoints
+            - No Google sign-in required when Custom Provider is active
+            - Streaming responses with markdown/code blocks
+            - Manual model ID entry + auto-fetch from /models endpoint
+
+            Branch: `${{ github.ref_name }}`
+            Commit: `${{ github.sha }}`
+
+            Installs alongside the official app as **AntiGem Dev** (`ai.antidev`).
           files: ${{ steps.find_apk.outputs.apk_path }}
           draft: false
           prerelease: true
