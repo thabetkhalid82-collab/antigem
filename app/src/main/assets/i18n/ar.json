@@ -1,0 +1,23 @@
+{
+    "agyCustomProvider.title": "مزود مخصص",
+    "agyCustomProvider.hint": "استخدم نقاط نهاية متوافقة مع OpenAI أو Anthropic (FreeLLMAPI، Ollama، LM Studio، إلخ)",
+    "agyCustomProvider.protocol": "تنسيق API",
+    "agyCustomProvider.baseUrl": "عنوان URL الأساسي",
+    "agyCustomProvider.baseUrlHint": "يقبل http://localhost و http://127.0.0.1 (HTTP غير مشفر مسموح)",
+    "agyCustomProvider.models": "النماذج",
+    "agyCustomProvider.modelId": "معرف النموذج",
+    "agyCustomProvider.fetchModels": "جلب النماذج",
+    "agyCustomProvider.active": "المزود المخصص نشط. محادثات Antigravity تستخدم نقطة النهاية المخصصة الخاصة بك.",
+    "agyCustomProvider.toolCalling": "الوكيل يستخدم الأدوات لإكمال طلبك",
+    "agyCustomProvider.maxRounds": "تم الوصول إلى الحد الأقصى لجولات استدعاء الأدوات",
+    "agyCustomProvider.workspace": "ملفات مساحة العمل",
+    "agyCustomProvider.workspaceEmpty": "لا توجد ملفات في مساحة العمل بعد. اطلب من الوكيل إنشاء شيء ما!",
+    "agyCustomProvider.downloadZip": "تنزيل ZIP",
+    "agyCustomProvider.clearWorkspace": "مسح مساحة العمل",
+    "agyCustomProvider.clearConfirm": "سيؤدي هذا إلى حذف جميع الملفات في مساحة عمل هذه الجلسة. لا يمكن التراجع عن هذا الإجراء.",
+    "agyCustomProvider.savedToDownloads": "تم الحفظ في Downloads/AntiGem/",
+    "agyCustomProvider.saveFailed": "فشل حفظ الملف",
+    "agyCustomProvider.clearWorkspaces": "مسح جميع مساحات العمل المخزنة مؤقتًا",
+    "agyCustomProvider.clearWorkspacesHint": "حذف الملفات المؤقتة من جلسات وكيل المزود المخصص",
+    "agyCustomProvider.workspaceSize": "تخزين مساحة العمل"
+}

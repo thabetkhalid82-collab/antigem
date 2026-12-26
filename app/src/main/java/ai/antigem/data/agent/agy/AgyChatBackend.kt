@@ -3663,9 +3663,34 @@ class AgyChatBackend(
         _currentConversation.value = updatedConv
         val currentAtts = _attachments.value.toList()
         _attachments.value = emptyList()
+
+        // Copy attachments into workspace so agent can access them
+        val sessionId = conv.sessionId.ifBlank { conv.id }
+        val workspace = ai.antigem.data.agent.agy.AgyCustomToolRunner.workspaceFor(application, sessionId)
+        val attachmentNotes = mutableListOf<String>()
+        for (att in currentAtts) {
+            if (att.path.isNotBlank()) {
+                try {
+                    val sourceFile = java.io.File(att.path)
+                    if (sourceFile.exists()) {
+                        val destFile = java.io.File(workspace, att.name.ifBlank { sourceFile.name })
+                        sourceFile.copyTo(destFile, overwrite = true)
+                        attachmentNotes.add("📎 Attached file saved to workspace: ${destFile.name} (${destFile.length()} bytes)")
+                    } else {
+                        attachmentNotes.add("⚠️ Attached file not found: ${att.name}")
+                    }
+                } catch (e: Exception) {
+                    attachmentNotes.add("⚠️ Failed to copy attachment ${att.name}: ${e.message}")
+                }
+            }
+        }
+
         val userContent = buildString {
             append(finalPrompt)
-            for (att in currentAtts) { append("\n\n[Attached: ${att.name.ifBlank { "file" }} (${att.mimeType ?: "unknown"})"); if (att.path.isNotBlank()) append(" at ${att.path}"); append("]") }
+            if (attachmentNotes.isNotEmpty()) {
+                append("\n\n")
+                append(attachmentNotes.joinToString("\n"))
+            }
         }
         val userMsg = ChatMessage(id = UUID.randomUUID().toString(), conversationId = conv.id, role = MessageRole.USER, content = userContent, isStreaming = false)
         val assistantMsgId = UUID.randomUUID().toString()
