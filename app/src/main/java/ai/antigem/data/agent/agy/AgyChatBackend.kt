@@ -3154,17 +3154,15 @@ class AgyChatBackend(
         if (conv != null && _compacting.value?.conversationId == conv.id) _compacting.value = null
 
         if (conv != null) {
-            // Custom provider: no hub to cancel; just stop the local streaming flag
-            if (!AgyCustomProvider.isActive()) {
+            if (AgyCustomProvider.isActive()) {
+                customProviderCancelled = true
+            } else {
                 backendScope.launch {
                     val hubUrl = AuthPreferences.currentHubUrl
                     agyHubClient.cancelCascadeInvocation(conv.id, hubUrl)
                 }
             }
-
-            val list = _messages.value.map {
-                if (it.isStreaming) it.copy(isStreaming = false) else it
-            }
+            val list = _messages.value.map { if (it.isStreaming) it.copy(isStreaming = false) else it }
             _messages.value = list
         }
     }
@@ -3640,12 +3638,11 @@ class AgyChatBackend(
         _quotaSummary.value = null
     }
 
-    // ---- Custom provider streaming (OpenAI / Anthropic compatible endpoints) ----
+    // ---- Custom provider: full agentic tool-calling loop ----
 
-    /**
-     * When Antigravity's Custom Provider is enabled (OpenAI or Anthropic mode), chat requests route here
-     * instead of through the Google agy --hub. Streaming responses appear in the Antigravity chat UI.
-     */
+    private val customProviderMaxRounds = 25
+    @Volatile private var customProviderCancelled = false
+
     private fun sendCustomProviderMessage(content: String, delivery: QueueDelivery?) {
         val providerState = AgyCustomProvider.state.value
         val model = providerState.selectedModelId.ifBlank {
@@ -3657,117 +3654,84 @@ class AgyChatBackend(
         }
         val finalPrompt = content.trim()
         if (finalPrompt.isBlank()) { delivery?.rejected(); return }
-
-        val conv = _currentConversation.value ?: run {
-            startNewChat()
-            _currentConversation.value ?: return
-        }
-
-        // Update conversation title from first message
+        val conv = _currentConversation.value ?: run { startNewChat(); _currentConversation.value ?: return }
         val isFirstUserMsg = _messages.value.none { it.role == MessageRole.USER }
         val updatedConv = if (isFirstUserMsg || conv.title == "New Chat" || conv.title.isBlank()) {
             val title = finalPrompt.take(40) + if (finalPrompt.length > 40) "..." else ""
             conv.copy(title = title, updatedAt = System.currentTimeMillis())
-        } else {
-            conv.copy(updatedAt = System.currentTimeMillis())
-        }
+        } else conv.copy(updatedAt = System.currentTimeMillis())
         _currentConversation.value = updatedConv
-
+        val currentAtts = _attachments.value.toList()
         _attachments.value = emptyList()
-
-        // Add user message to the chat
-        val userMsg = ChatMessage(
-            id = UUID.randomUUID().toString(),
-            conversationId = conv.id,
-            role = MessageRole.USER,
-            content = finalPrompt,
-            isStreaming = false
-        )
+        val userContent = buildString {
+            append(finalPrompt)
+            for (att in currentAtts) { append("\n\n[Attached: ${att.name.ifBlank { "file" }} (${att.mimeType ?: "unknown"})"); if (att.path.isNotBlank()) append(" at ${att.path}"); append("]") }
+        }
+        val userMsg = ChatMessage(id = UUID.randomUUID().toString(), conversationId = conv.id, role = MessageRole.USER, content = userContent, isStreaming = false)
         val assistantMsgId = UUID.randomUUID().toString()
-        val assistantMsg = ChatMessage(
-            id = assistantMsgId,
-            conversationId = conv.id,
-            role = MessageRole.ASSISTANT,
-            content = "",
-            isStreaming = true,
-            modelId = model
-        )
+        val assistantMsg = ChatMessage(id = assistantMsgId, conversationId = conv.id, role = MessageRole.ASSISTANT, content = "", isStreaming = true, modelId = model)
         _messages.value = _messages.value + userMsg + assistantMsg
         _isStreaming.value = true
-
-        // Add to conversations list if new
-        if (!_conversations.value.any { it.id == conv.id }) {
-            _conversations.value = listOf(updatedConv) + _conversations.value
-        } else {
-            _conversations.value = _conversations.value.map { if (it.id == updatedConv.id) updatedConv else it }
-        }
-
+        customProviderCancelled = false
+        if (!_conversations.value.any { it.id == conv.id }) _conversations.value = listOf(updatedConv) + _conversations.value
+        else _conversations.value = _conversations.value.map { if (it.id == updatedConv.id) updatedConv else it }
         delivery?.accepted()
+        backendScope.launch(Dispatchers.IO) { customProviderToolLoop(conv.id, assistantMsgId, model, userContent, currentAtts) }
+    }
 
-        backendScope.launch(Dispatchers.IO) {
-            try {
-                // Build message history for the API call
-                val history = _messages.value.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
-                    .filter { it.id != assistantMsgId } // exclude the empty assistant placeholder
-                    .map { AgyCustomStreamClient.ChatMessage(role = it.role.name.lowercase(), content = it.content) }
-
-                val accumulated = StringBuilder()
-                val thinkingAccumulated = StringBuilder()
-
-                var streamError: String? = null
-                AgyCustomStreamClient.streamChat(
-                    messages = history,
-                    model = model
-                ).collect { event ->
-                    if (streamError != null) return@collect
-                    if (event.error != null) {
-                        streamError = event.error
-                        return@collect
-                    }
-                    if (event.content.isNotEmpty()) {
-                        accumulated.append(event.content)
-                    }
-                    if (event.thinkingContent.isNotEmpty()) {
-                        thinkingAccumulated.append(event.thinkingContent)
-                    }
-                    withContext(Dispatchers.Main) {
-                        updateCustomAssistantMessage(
-                            assistantMsgId,
-                            accumulated.toString(),
-                            thinkingAccumulated.toString(),
-                            true,
-                            event.model ?: model
-                        )
-                    }
-                }
-
-                if (streamError != null) {
-                    withContext(Dispatchers.Main) {
-                        val errMsg = "⚠️ **Custom Provider Error**\n\n$streamError"
-                        updateCustomAssistantMessage(assistantMsgId, errMsg, thinkingAccumulated.toString(), false, model)
-                        _isStreaming.value = false
-                    }
-                    return@launch
-                }
-
-                withContext(Dispatchers.Main) {
-                    updateCustomAssistantMessage(
-                        assistantMsgId,
-                        accumulated.toString(),
-                        thinkingAccumulated.toString(),
-                        false,
-                        model
-                    )
-                    _isStreaming.value = false
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    val errMsg = "⚠️ **Connection Error**\n\nCould not reach ${providerState.baseUrl}\n\n`${e.message}`"
-                    updateCustomAssistantMessage(assistantMsgId, errMsg, "", false, model)
-                    _isStreaming.value = false
-                }
+    private suspend fun customProviderToolLoop(convId: String, assistantMsgId: String, model: String, userContent: String, attachments: List<ChatAttachment>) {
+        val projectDir = ai.antigem.data.daemon.IdeDaemonManager.activeProject.value?.path ?: java.io.File(application.filesDir.parentFile, "files").absolutePath
+        val apiMessages = mutableListOf<AgyCustomStreamClient.ChatMessage>()
+        apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "system", content = ai.antigem.data.agent.agy.AgyCustomToolRunner.defaultSystemPrompt(projectDir)))
+        val history = _messages.value.filter { it.id != assistantMsgId }.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }.takeLast(20)
+        for (msg in history) apiMessages.add(AgyCustomStreamClient.ChatMessage(role = msg.role.name.lowercase(), content = msg.content))
+        val tools = ai.antigem.data.agent.agy.AgyCustomToolRunner.toolsDefinition()
+        for (round in 0 until customProviderMaxRounds) {
+            if (customProviderCancelled) break
+            val accumulated = StringBuilder(); val thinkingAccumulated = StringBuilder()
+            var streamError: String? = null; var toolCallsResult: List<AgyCustomStreamClient.PendingToolCall> = emptyList(); var finishReason: String? = null
+            AgyCustomStreamClient.streamChat(messages = apiMessages, model = model, tools = tools).collect { event ->
+                if (customProviderCancelled || streamError != null) return@collect
+                if (event.error != null) { streamError = event.error; return@collect }
+                if (event.content.isNotEmpty()) accumulated.append(event.content)
+                if (event.thinkingContent.isNotEmpty()) thinkingAccumulated.append(event.thinkingContent)
+                if (event.finishReason != null) { finishReason = event.finishReason; if (event.toolCalls.isNotEmpty()) toolCallsResult = event.toolCalls }
+                withContext(Dispatchers.Main) { updateCustomAssistantMessage(assistantMsgId, accumulated.toString(), thinkingAccumulated.toString(), true, event.model ?: model) }
             }
+            if (customProviderCancelled || streamError != null) {
+                withContext(Dispatchers.Main) { val fc = if (streamError != null) "⚠️ **Error**\n\n$streamError" else accumulated.toString(); updateCustomAssistantMessage(assistantMsgId, fc, thinkingAccumulated.toString(), false, model); _isStreaming.value = false }
+                return
+            }
+            if (finishReason != "tool_calls" || toolCallsResult.isEmpty()) {
+                withContext(Dispatchers.Main) { updateCustomAssistantMessage(assistantMsgId, accumulated.toString(), thinkingAccumulated.toString(), false, model); _isStreaming.value = false }
+                return
+            }
+            apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "assistant", content = accumulated.toString(), toolCalls = toolCallsResult))
+            for (tc in toolCallsResult) {
+                if (customProviderCancelled) break
+                val toolCallObj = ai.antigem.domain.model.ToolCall(id = tc.id, name = tc.name, toolType = ai.antigem.domain.model.ToolType.BASH, command = tc.arguments, status = "RUNNING", filePath = try { val a = org.json.JSONObject(tc.arguments); a.optString("path", a.optString("command", "")).take(100) } catch (_: Exception) { "" })
+                withContext(Dispatchers.Main) { addToolCallToMessage(assistantMsgId, toolCallObj) }
+                val result = ai.antigem.data.agent.agy.AgyCustomToolRunner.execute(application, tc.id, tc.name, tc.arguments)
+                withContext(Dispatchers.Main) { updateToolCallResult(assistantMsgId, tc.id, result.content, result.isError) }
+                apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "tool", content = result.content, toolCallId = tc.id))
+            }
+            withContext(Dispatchers.Main) { updateCustomAssistantMessage(assistantMsgId, accumulated.toString(), thinkingAccumulated.toString(), true, model) }
         }
+        withContext(Dispatchers.Main) {
+            val list = _messages.value.toMutableList(); val idx = list.indexOfFirst { it.id == assistantMsgId }
+            if (idx >= 0) { val e = list[idx]; list[idx] = e.copy(content = e.content + "\n\n*(Reached maximum tool-calling rounds)*", isStreaming = false); _messages.value = list }
+            _isStreaming.value = false
+        }
+    }
+
+    private fun addToolCallToMessage(msgId: String, toolCall: ai.antigem.domain.model.ToolCall) {
+        val list = _messages.value.toMutableList(); val idx = list.indexOfFirst { it.id == msgId }
+        if (idx >= 0) { list[idx] = list[idx].copy(toolCalls = list[idx].toolCalls + toolCall); _messages.value = list }
+    }
+
+    private fun updateToolCallResult(msgId: String, toolCallId: String, output: String, isError: Boolean) {
+        val list = _messages.value.toMutableList(); val idx = list.indexOfFirst { it.id == msgId }
+        if (idx >= 0) { val uc = list[idx].toolCalls.map { tc -> if (tc.id == toolCallId) tc.copy(status = if (isError) "FAILED" else "SUCCESS", output = output.take(8000), exitCode = if (isError) 1 else 0) else tc }; list[idx] = list[idx].copy(toolCalls = uc); _messages.value = list }
     }
 
     private fun updateCustomAssistantMessage(

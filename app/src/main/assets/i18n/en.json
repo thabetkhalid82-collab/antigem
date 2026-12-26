@@ -137,6 +137,8 @@
     "agyCustomProvider.modelId": "Model ID",
     "agyCustomProvider.fetchModels": "Fetch models",
     "agyCustomProvider.active": "Custom provider is active. Antigravity chats use your custom endpoint.",
+    "agyCustomProvider.toolCalling": "Agent is using tools to complete your request",
+    "agyCustomProvider.maxRounds": "Reached maximum tool-calling rounds",
     "deviceLink.hostPermissions": "Host permissions",
     "deviceLink.metadataReason": "Share the operating system, bridge version and runtime role with this device.",
     "deviceLink.agentReason": "Let this device check whether this agent is running.",
