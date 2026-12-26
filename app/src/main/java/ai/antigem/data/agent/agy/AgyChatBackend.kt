@@ -3676,13 +3676,15 @@ class AgyChatBackend(
         if (!_conversations.value.any { it.id == conv.id }) _conversations.value = listOf(updatedConv) + _conversations.value
         else _conversations.value = _conversations.value.map { if (it.id == updatedConv.id) updatedConv else it }
         delivery?.accepted()
-        backendScope.launch(Dispatchers.IO) { customProviderToolLoop(conv.id, assistantMsgId, model, userContent, currentAtts) }
+        backendScope.launch(Dispatchers.IO) { customProviderToolLoop(conv.id, conv.sessionId, assistantMsgId, model, userContent, currentAtts) }
     }
 
-    private suspend fun customProviderToolLoop(convId: String, assistantMsgId: String, model: String, userContent: String, attachments: List<ChatAttachment>) {
-        val projectDir = ai.antigem.data.daemon.IdeDaemonManager.activeProject.value?.path ?: java.io.File(application.filesDir.parentFile, "files").absolutePath
+    private suspend fun customProviderToolLoop(convId: String, sessionId: String, assistantMsgId: String, model: String, userContent: String, attachments: List<ChatAttachment>) {
+        val workspace = ai.antigem.data.agent.agy.AgyCustomToolRunner.workspaceFor(application, sessionId.ifBlank { convId })
+        val workspacePath = workspace.absolutePath
+        ai.antigem.data.agent.agy.AgyCustomToolRunner.resetLoopDetection()
         val apiMessages = mutableListOf<AgyCustomStreamClient.ChatMessage>()
-        apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "system", content = ai.antigem.data.agent.agy.AgyCustomToolRunner.defaultSystemPrompt(projectDir)))
+        apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "system", content = ai.antigem.data.agent.agy.AgyCustomToolRunner.defaultSystemPrompt(workspacePath)))
         val history = _messages.value.filter { it.id != assistantMsgId }.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }.takeLast(20)
         for (msg in history) apiMessages.add(AgyCustomStreamClient.ChatMessage(role = msg.role.name.lowercase(), content = msg.content))
         val tools = ai.antigem.data.agent.agy.AgyCustomToolRunner.toolsDefinition()
@@ -3707,11 +3709,16 @@ class AgyChatBackend(
                 return
             }
             apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "assistant", content = accumulated.toString(), toolCalls = toolCallsResult))
+            // Anti-loop: stop if the agent is repeating the same failing calls
+            if (ai.antigem.data.agent.agy.AgyCustomToolRunner.isLooping()) {
+                apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "user", content = "[System: You appear to be stuck in a loop of repeated failing tool calls. Please try a completely different approach or explain what's blocking you.]"))
+                continue
+            }
             for (tc in toolCallsResult) {
                 if (customProviderCancelled) break
                 val toolCallObj = ai.antigem.domain.model.ToolCall(id = tc.id, name = tc.name, toolType = ai.antigem.domain.model.ToolType.BASH, command = tc.arguments, status = "RUNNING", filePath = try { val a = org.json.JSONObject(tc.arguments); a.optString("path", a.optString("command", "")).take(100) } catch (_: Exception) { "" })
                 withContext(Dispatchers.Main) { addToolCallToMessage(assistantMsgId, toolCallObj) }
-                val result = ai.antigem.data.agent.agy.AgyCustomToolRunner.execute(application, tc.id, tc.name, tc.arguments)
+                val result = ai.antigem.data.agent.agy.AgyCustomToolRunner.execute(application, tc.id, tc.name, tc.arguments, sessionId.ifBlank { convId })
                 withContext(Dispatchers.Main) { updateToolCallResult(assistantMsgId, tc.id, result.content, result.isError) }
                 apiMessages.add(AgyCustomStreamClient.ChatMessage(role = "tool", content = result.content, toolCallId = tc.id))
             }

@@ -373,6 +373,29 @@ private fun CustomProviderSection(state: AgyCustomProvider.State) {
                     )
                 }
             }
+
+            // Workspace cleanup
+            Spacer(Modifier.height(16.dp))
+            SearchableSetting(SettingsSection.AGY_PROVIDER, L.agyCustomProvider.clearWorkspaces,
+                hint = L.agyCustomProvider.clearWorkspacesHint,
+                keywords = "workspace cleanup storage temporary files") {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                val sizeText = remember {
+                    val bytes = ai.antigem.data.agent.agy.AgyCustomToolRunner.totalWorkspaceSize(ctx)
+                    when {
+                        bytes < 1024 -> "$bytes B"
+                        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+                        else -> "${"%.1f".format(bytes / (1024.0 * 1024.0))} MB"
+                    }
+                }
+                Column {
+                    Text("${L.agyCustomProvider.workspaceSize}: $sizeText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(onClick = { ai.antigem.data.agent.agy.AgyCustomToolRunner.clearAllWorkspaces(ctx) }) {
+                        Text(L.agyCustomProvider.clearWorkspaces, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
         }
     }
 }
