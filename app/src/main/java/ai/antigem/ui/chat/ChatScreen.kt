@@ -572,6 +572,7 @@ fun ChatScreen(
     var showGitCloneDialog by remember(currentConv?.id) { mutableStateOf(false) }
     var showWorkspaceFolderBrowserDialog by remember(currentConv?.id) { mutableStateOf(false) }
     var showStopConfirmDialog by remember { mutableStateOf(false) }
+    var showWorkspacePanel by remember(currentConv?.id) { mutableStateOf(false) }
     var isInitialGracePeriod by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
@@ -3435,6 +3436,21 @@ fun ChatScreen(
                 }
             }
 
+            // Workspace panel button for Custom Provider chats
+            if (isAgyChat && AgyCustomProvider.state.value.enabled && currentConv != null) {
+                FloatingActionButton(
+                    onClick = { showWorkspacePanel = true },
+                    modifier = Modifier
+                        .padding(end = 16.dp, bottom = 80.dp)
+                        .align(Alignment.BottomEnd)
+                        .size(48.dp),
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = "Workspace Files")
+                }
+            }
+
             ChatJumpButton(listState, inputExpanded, onBottomAreaTopChanged,
                 promptNavigation = { placement ->
                     PromptNavigator(listState, feedItems, arrowsModifier = placement)
@@ -4315,6 +4331,14 @@ fun ChatScreen(
                 navigation.settings(SettingsLaunch(SettingsSection.CONNECT_PC))
                 drawerState.close()
             }
+        )
+    }
+
+    // Workspace panel for Custom Provider chats
+    if (showWorkspacePanel && currentConv != null) {
+        ai.antigem.ui.components.WorkspacePanel(
+            sessionId = currentConv?.sessionId ?: currentConv?.id ?: "default",
+            onDismiss = { showWorkspacePanel = false }
         )
     }
 

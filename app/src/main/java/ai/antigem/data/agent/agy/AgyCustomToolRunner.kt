@@ -209,6 +209,50 @@ object AgyCustomToolRunner {
                 })
             })
         })
+        tools.put(JSONObject().apply {
+            put("type", "function")
+            put("function", JSONObject().apply {
+                put("name", "fetch_url")
+                put("description", "Fetch a web page and extract text content (max 2MB). Blocks internal/LAN URLs except configured provider.")
+                put("parameters", JSONObject().apply {
+                    put("type", "object")
+                    put("properties", JSONObject().apply {
+                        put("url", JSONObject().apply { put("type", "string"); put("description", "HTTP(S) URL to fetch") })
+                    })
+                    put("required", JSONArray().apply { put("url") })
+                })
+            })
+        })
+        tools.put(JSONObject().apply {
+            put("type", "function")
+            put("function", JSONObject().apply {
+                put("name", "web_search")
+                put("description", "Search the web using DuckDuckGo. Returns titles, URLs, and snippets.")
+                put("parameters", JSONObject().apply {
+                    put("type", "object")
+                    put("properties", JSONObject().apply {
+                        put("query", JSONObject().apply { put("type", "string"); put("description", "Search query") })
+                    })
+                    put("required", JSONArray().apply { put("query") })
+                })
+            })
+        })
+        tools.put(JSONObject().apply {
+            put("type", "function")
+            put("function", JSONObject().apply {
+                put("name", "generate_video")
+                put("description", "Generate a video from text prompt using the AI video API. Saves to workspace.")
+                put("parameters", JSONObject().apply {
+                    put("type", "object")
+                    put("properties", JSONObject().apply {
+                        put("prompt", JSONObject().apply { put("type", "string"); put("description", "Video description") })
+                        put("filename", JSONObject().apply { put("type", "string"); put("description", "Output filename (e.g. 'demo.mp4')") })
+                        put("model", JSONObject().apply { put("type", "string"); put("description", "Video model (optional)") })
+                    })
+                    put("required", JSONArray().apply { put("prompt") })
+                })
+            })
+        })
         return tools
     }
 
@@ -226,6 +270,9 @@ object AgyCustomToolRunner {
                 "search_files" -> searchFiles(context, toolCallId, args, projectDir)
                 "generate_image" -> generateImage(toolCallId, args, projectDir)
                 "generate_audio" -> generateAudio(toolCallId, args, projectDir)
+                "fetch_url" -> fetchUrl(toolCallId, args)
+                "web_search" -> webSearch(toolCallId, args)
+                "generate_video" -> generateVideo(toolCallId, args, projectDir)
                 else -> ToolResult(toolCallId, "Unknown tool: $toolName", isError = true)
             }
             // Track for loop detection
@@ -250,8 +297,31 @@ object AgyCustomToolRunner {
         val blockReason = isCommandBlocked(command)
         if (blockReason != null) return ToolResult(toolCallId, blockReason, isError = true)
         val workdir = args.optString("workdir", "").ifBlank { projectDir }
-        val timeout = args.optLong("timeout", 120L)
-        val result = LocalEnvironmentManager.executeCommand(command = command, context = context, workingDir = workdir, timeoutSeconds = timeout)
+        val timeout = args.optLong("timeout", 120L).coerceAtMost(180L)
+
+        // Set up Termux environment variables
+        val termuxBash = File(context.filesDir, "usr/bin/bash")
+        val termuxSh = File(context.filesDir, "usr/bin/sh")
+        val hasTermux = termuxBash.canExecute() || termuxSh.canExecute()
+
+        val customEnv = mutableMapOf<String, String>()
+        if (hasTermux) {
+            val prefix = File(context.filesDir, "usr").absolutePath
+            customEnv["PREFIX"] = prefix
+            customEnv["HOME"] = projectDir
+            customEnv["PATH"] = "$prefix/bin:$prefix/local/bin:/system/bin:/system/xbin"
+            customEnv["LD_LIBRARY_PATH"] = "$prefix/lib"
+            customEnv["TMPDIR"] = projectDir
+            customEnv["LANG"] = "en_US.UTF-8"
+        }
+
+        val result = LocalEnvironmentManager.executeCommand(
+            command = command,
+            context = context,
+            workingDir = workdir,
+            customEnv = customEnv.ifEmpty { null },
+            timeoutSeconds = timeout
+        )
         val output = buildString { append(result.output.take(MAX_OUTPUT)); if (result.output.length > MAX_OUTPUT) append("\n[...truncated...]"); append("\n\n[exit code: ${result.exitCode}, duration: ${result.durationMs}ms]") }
         return ToolResult(toolCallId, output, isError = result.exitCode != 0)
     }
@@ -382,6 +452,169 @@ object AgyCustomToolRunner {
         } catch (e: Exception) { ToolResult(toolCallId, "Audio generation error: ${e.message}", isError = true) }
     }
 
+    private fun fetchUrl(toolCallId: String, args: JSONObject): ToolResult {
+        val urlStr = args.optString("url", "")
+        if (urlStr.isBlank()) return ToolResult(toolCallId, "Error: url is required", isError = true)
+
+        // SSRF protection: block internal/LAN URLs except configured provider
+        val provider = AgyCustomProvider.state.value
+        val allowedHost = try { URL(provider.baseUrl).host } catch (_: Exception) { "localhost" }
+
+        try {
+            val parsed = URL(urlStr)
+            val host = parsed.host.lowercase()
+
+            // Block private/internal networks
+            if (host != allowedHost &&
+                (host == "localhost" ||
+                 host == "127.0.0.1" ||
+                 host == "0.0.0.0" ||
+                 host.startsWith("10.") ||
+                 host.startsWith("172.16.") ||
+                 host.startsWith("172.17.") ||
+                 host.startsWith("172.18.") ||
+                 host.startsWith("172.19.") ||
+                 host.startsWith("172.2") ||
+                 host.startsWith("172.3") ||
+                 host.startsWith("192.168.") ||
+                 host.endsWith(".local") ||
+                 host.endsWith(".internal"))) {
+                return ToolResult(toolCallId, "BLOCKED: Internal/LAN URLs are not allowed (except configured provider)", isError = true)
+            }
+        } catch (e: Exception) {
+            return ToolResult(toolCallId, "Error: Invalid URL - ${e.message}", isError = true)
+        }
+
+        return try {
+            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            conn.connectTimeout = 15_000; conn.readTimeout = 30_000; conn.requestMethod = "GET"
+            conn.setRequestProperty("User-Agent", "AntiGem/1.0 (Android)")
+            conn.instanceFollowRedirects = true
+
+            if (conn.responseCode != 200) {
+                return ToolResult(toolCallId, "HTTP ${conn.responseCode}", isError = true)
+            }
+
+            // Read with 2MB limit
+            val bytes = ByteArray(8192)
+            val buffer = java.io.ByteArrayOutputStream()
+            var totalRead = 0
+            conn.inputStream.use { input ->
+                while (true) {
+                    val read = input.read(bytes)
+                    if (read == -1) break
+                    if (totalRead + read > 2_097_152) { // 2MB limit
+                        buffer.write(bytes, 0, 2_097_152 - totalRead)
+                        break
+                    }
+                    buffer.write(bytes, 0, read)
+                    totalRead += read
+                }
+            }
+
+            val html = buffer.toString("UTF-8")
+            val text = stripHtml(html).take(MAX_OUTPUT)
+            ToolResult(toolCallId, "Fetched ${buffer.size()} bytes from $urlStr\n\n$text")
+        } catch (e: Exception) {
+            ToolResult(toolCallId, "Fetch error: ${e.message}", isError = true)
+        }
+    }
+
+    private fun stripHtml(html: String): String {
+        // Remove script and style tags with content
+        var text = html.replace(Regex("<script[^>]*>.*?</script>", RegexOption.DOT_MATCHES_ALL), "")
+        text = text.replace(Regex("<style[^>]*>.*?</style>", RegexOption.DOT_MATCHES_ALL), "")
+        // Remove HTML tags
+        text = text.replace(Regex("<[^>]+>"), " ")
+        // Decode HTML entities
+        text = android.text.Html.fromHtml(text, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+        // Normalize whitespace
+        return text.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun webSearch(toolCallId: String, args: JSONObject): ToolResult {
+        val query = args.optString("query", "")
+        if (query.isBlank()) return ToolResult(toolCallId, "Error: query is required", isError = true)
+
+        return try {
+            // Use DuckDuckGo HTML search (no API key required)
+            val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
+            val url = "https://html.duckduckgo.com/html/?q=$encodedQuery"
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 15_000; conn.readTimeout = 30_000; conn.requestMethod = "GET"
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; AntiGem)")
+
+            if (conn.responseCode != 200) {
+                return ToolResult(toolCallId, "Search failed: HTTP ${conn.responseCode}", isError = true)
+            }
+
+            val html = conn.inputStream.bufferedReader().readText()
+
+            // Parse search results (simplified extraction)
+            val results = mutableListOf<String>()
+            val resultPattern = Regex("""<a rel="nofollow" class="result__a" href="([^"]+)">([^<]+)</a>""")
+            val snippetPattern = Regex("""<a class="result__snippet" href="[^"]*">([^<]+)</a>""")
+
+            val resultMatches = resultPattern.findAll(html).toList()
+            val snippetMatches = snippetPattern.findAll(html).toList()
+
+            for (i in 0 until minOf(10, resultMatches.size)) {
+                val urlMatch = resultMatches[i].groupValues[1]
+                val title = resultMatches[i].groupValues[2]
+                val snippet = if (i < snippetMatches.size) snippetMatches[i].groupValues[1] else ""
+                results.add("${i + 1}. $title\n   $urlMatch\n   $snippet\n")
+            }
+
+            if (results.isEmpty()) {
+                ToolResult(toolCallId, "No results found for: $query")
+            } else {
+                ToolResult(toolCallId, "Search results for: $query\n\n${results.joinToString("\n")}")
+            }
+        } catch (e: Exception) {
+            ToolResult(toolCallId, "Search error: ${e.message}", isError = true)
+        }
+    }
+
+    private fun generateVideo(toolCallId: String, args: JSONObject, projectDir: String): ToolResult {
+        val prompt = args.optString("prompt", "")
+        if (prompt.isBlank()) return ToolResult(toolCallId, "Error: prompt is required", isError = true)
+        val filename = args.optString("filename", "video.mp4").ifBlank { "video.mp4" }
+        val model = args.optString("model", "")
+        val provider = AgyCustomProvider.state.value
+        val root = normalizeBaseUrl(provider.baseUrl)
+        val url = "$root/v1/videos/generations"
+
+        return try {
+            val body = JSONObject().apply {
+                put("prompt", prompt)
+                if (model.isNotBlank()) put("model", model)
+            }
+
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 60_000; conn.readTimeout = 300_000; conn.requestMethod = "POST"; conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            if (provider.apiKey.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer ${provider.apiKey}")
+
+            conn.outputStream.use { it.write(body.toString().toByteArray()); it.flush() }
+
+            if (conn.responseCode != 200) {
+                val err = conn.errorStream?.bufferedReader()?.readText()?.take(300) ?: "HTTP ${conn.responseCode}"
+                return ToolResult(toolCallId, "Video generation failed: $err", isError = true)
+            }
+
+            val outFile = resolvePath(filename, projectDir); outFile.parentFile?.mkdirs()
+            conn.inputStream.use { input -> outFile.outputStream().use { output -> input.copyTo(output) } }
+
+            if (!outFile.exists() || outFile.length() == 0L) {
+                return ToolResult(toolCallId, "Video generation returned empty file", isError = true)
+            }
+
+            ToolResult(toolCallId, "Video saved to ${outFile.absolutePath} (${formatSize(outFile.length())})")
+        } catch (e: Exception) {
+            ToolResult(toolCallId, "Video generation error: ${e.message}", isError = true)
+        }
+    }
+
     private fun normalizeBaseUrl(baseUrl: String): String {
         var root = baseUrl.trimEnd('/')
         if (root.endsWith("/v1")) root = root.dropLast(3)
@@ -394,17 +627,57 @@ object AgyCustomToolRunner {
         else -> "${"%.1f".format(bytes / (1024.0 * 1024.0))} MB"
     }
 
+    /** Lists all files in a workspace for UI display. */
+    fun listWorkspaceFiles(context: Context, sessionId: String): List<WorkspaceFile> {
+        val workspace = workspaceFor(context, sessionId)
+        if (!workspace.exists()) return emptyList()
+        return workspace.walkTopDown()
+            .filter { it.isFile }
+            .map { file ->
+                WorkspaceFile(
+                    name = file.name,
+                    relativePath = file.relativeTo(workspace).path,
+                    absolutePath = file.absolutePath,
+                    size = file.length(),
+                    isDeliverable = isDeliverable(file.name)
+                )
+            }
+            .toList()
+    }
+
+    data class WorkspaceFile(
+        val name: String,
+        val relativePath: String,
+        val absolutePath: String,
+        val size: Long,
+        val isDeliverable: Boolean
+    )
+
+    private val DELIVERABLE_EXTENSIONS = setOf(
+        ".docx", ".pdf", ".pptx", ".xlsx", ".html", ".htm",
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+        ".mp4", ".mp3", ".wav", ".ogg", ".aac",
+        ".zip", ".tar", ".gz",
+        ".csv", ".json", ".xml", ".txt"
+    )
+
+    fun isDeliverable(filename: String): Boolean {
+        val ext = filename.substringAfterLast('.', "").lowercase()
+        return DELIVERABLE_EXTENSIONS.any { it == ".$ext" }
+    }
+
     fun defaultSystemPrompt(projectDir: String): String = """You are an autonomous AI agent inside AntiGem on Android. Your sandboxed workspace: $projectDir
 
-TOOLS: run_shell, read_file, write_file, edit_file, list_directory, search_files, generate_image, generate_audio.
+TOOLS: run_shell, read_file, write_file, edit_file, list_directory, search_files, fetch_url, web_search, generate_image, generate_audio, generate_video.
 
 RULES:
 1. DO tasks end-to-end with tools. Don't just describe — EXECUTE.
 2. All file paths are relative to the workspace. Never use /sdcard or /storage.
 3. For documents: pip install packages then run python3 scripts. Verify files exist.
 4. For Arabic .docx: python-docx with RTL XML (w:bidi paragraphs, w:rtl runs). Arabic fonts.
-5. For Arabic PDF: pip install fpdf2 arabic-reshaper python-bidi. Font: /system/fonts/NotoNaskhArabic-Regular.ttf (fallback: /system/fonts/NotoSansArabic-Regular.ttf).
+5. For Arabic PDF: pip install fpdf2 arabic-reshaper python-bidi. Font: /system/fonts/NotoNaskhArabic-Regular.ttf (fallback: /system/fonts/NotoSansArabic-Regular.ttf). NEVER use raw reportlab without arabic-reshaper + python-bidi.
 6. For websites: create site/ with index.html, css/, js/.
-7. If a command fails twice, try a different approach.
-8. Always verify created files exist and report paths/sizes."""
+7. Use fetch_url to read web pages (max 2MB, HTML stripped to text). Use web_search for DuckDuckGo search.
+8. If a command fails twice, try a different approach. Don't repeat the same failing command.
+9. Always verify created files exist with list_directory and report their paths and sizes."""
 }
