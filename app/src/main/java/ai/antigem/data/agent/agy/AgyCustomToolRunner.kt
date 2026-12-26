@@ -367,7 +367,8 @@ object AgyCustomToolRunner {
             conn.connectTimeout = 15_000; conn.readTimeout = 30_000
             conn.setRequestProperty("User-Agent", "AntiGem/1.0")
             conn.instanceFollowRedirects = true
-            val bytes = conn.inputStream.use { it.readBytes().take(FETCH_URL_MAX_BYTES).toByteArray() }
+            val raw = conn.inputStream.use { it.readBytes() }
+            val bytes = if (raw.size > FETCH_URL_MAX_BYTES) raw.copyOfRange(0, FETCH_URL_MAX_BYTES) else raw
             val text = String(bytes, Charsets.UTF_8)
             // Simple HTML-to-text: strip tags
             val plain = text.replace(Regex("<script[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), "")
